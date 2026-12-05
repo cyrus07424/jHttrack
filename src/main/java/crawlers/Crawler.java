@@ -124,6 +124,16 @@ public class Crawler {
 	private static final int MAX_REDIRECTS = 10;
 
 	/**
+	 * 本文受信の期限切れ時にストリームを閉じるためのウォッチドッグ.
+	 */
+	private static final java.util.concurrent.ScheduledExecutorService BODY_WATCHDOG =
+			java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+				Thread t = new Thread(r, "jhttrack-body-watchdog");
+				t.setDaemon(true);
+				return t;
+			});
+
+	/**
 	 * 1レスポンスあたりのボディ最大サイズ（バイト）.
 	 *
 	 * <p>巨大なメディア等でヒープを使い切らないための上限です。超過した場合は
@@ -195,11 +205,11 @@ public class Crawler {
 		if (uri == null || uri.getFragment() == null) {
 			return uri;
 		}
-		try {
-			return new URI(uri.getScheme(), uri.getAuthority(), uri.getPath(), uri.getQuery(), null);
-		} catch (URISyntaxException e) {
-			return uri;
-		}
+		// Cut the raw string at '#' so percent-escapes stay intact
+		// (rebuilding from decoded components would rewrite %2F etc.).
+		String raw = uri.toString();
+		int hash = raw.indexOf('#');
+		return hash < 0 ? uri : URI.create(raw.substring(0, hash));
 	}
 
 	/**
@@ -328,7 +338,15 @@ public class Crawler {
 				if (hop == MAX_REDIRECTS) {
 					throw new IOException("Too many redirects for " + uri);
 				}
-				URI next = current.resolve(location.trim());
+				URI next;
+				try {
+					next = current.resolve(location.trim());
+				} catch (IllegalArgumentException e) {
+					throw new IOException("Invalid redirect location '" + location + "' for " + current, e);
+				}
+				if (!CrawlUtils.isHttp(next)) {
+					throw new IOException("Unsupported redirect scheme for " + next);
+				}
 				if (!sameOrigin(current, next)) {
 					auth = null;
 				}
@@ -352,7 +370,10 @@ public class Crawler {
 				if (authHeader == null) {
 					throw new IOException("Basic auth cancelled for " + current);
 				}
-				return fetchWithAuthorization(uri, authHeader, basicAuthAttempt + 1, newRealm);
+				// Retry the URI that actually issued the challenge. After a
+				// cross-origin redirect that is 'current', not the original 'uri';
+				// sending the new credentials to 'uri' would leak them.
+				return fetchWithAuthorization(current, authHeader, basicAuthAttempt + 1, newRealm);
 			}
 
 			if (status >= 400) {
@@ -360,7 +381,23 @@ public class Crawler {
 				throw new IOException("HTTP " + status + " for " + current);
 			}
 
-			byte[] body = readBody(response, deadlineNanos, current);
+			byte[] body;
+			if (timeoutMillis > 0) {
+				// A blocking read does not notice the deadline by itself, so close
+				// the stream when it passes; the read then fails with IOException.
+				long remainingMillis = Math.max(1L,
+						Duration.ofNanos(deadlineNanos - System.nanoTime()).toMillis());
+				java.util.concurrent.ScheduledFuture<?> watchdog = BODY_WATCHDOG.schedule(() -> {
+					closeQuietly(response.body());
+				}, remainingMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+				try {
+					body = readBody(response, deadlineNanos, current);
+				} finally {
+					watchdog.cancel(false);
+				}
+			} else {
+				body = readBody(response, deadlineNanos, current);
+			}
 			String contentType = response.headers().firstValue("Content-Type").orElse("");
 			Charset charset = parseCharset(contentType);
 			Document document = null;
