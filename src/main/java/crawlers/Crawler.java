@@ -413,6 +413,19 @@ public class Crawler {
 	}
 
 	/**
+	 * 文字列中の文字の出現回数を数えます。
+	 */
+	private static int countChar(String value, char c) {
+		int count = 0;
+		for (int i = 0; i < value.length(); i++) {
+			if (value.charAt(i) == c) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	/**
 	 * 2つのURIが同一オリジン（scheme/host/port）かどうかを判定します。
 	 */
 	private boolean sameOrigin(URI a, URI b) {
@@ -516,6 +529,39 @@ public class Crawler {
 	}
 
 	/**
+	 * 開始URLをRefererとして使う際の値を、送信先に応じて制限します。
+	 *
+	 * <p>同一オリジン宛ては開始URLそのまま、別オリジン宛てはオリジン部分のみ、
+	 * HTTPSの開始URLからHTTP宛てへは送りません（開始URLのクエリ等の秘密情報を
+	 * 外部へ漏らさないため）。</p>
+	 */
+	private String scopedReferer(URI target) {
+		if (startUri == null || target == null) {
+			return null;
+		}
+		if (sameOrigin(startUri, target)) {
+			return startUri.toString();
+		}
+		String startScheme = startUri.getScheme() != null
+				? startUri.getScheme().toLowerCase(Locale.ENGLISH) : "";
+		String targetScheme = target.getScheme() != null
+				? target.getScheme().toLowerCase(Locale.ENGLISH) : "";
+		if ("https".equals(startScheme) && !"https".equals(targetScheme)) {
+			return null;
+		}
+		if (startUri.getHost() == null) {
+			return null;
+		}
+		StringBuilder sb = new StringBuilder();
+		sb.append(startScheme).append("://").append(startUri.getHost());
+		if (startUri.getPort() != -1) {
+			sb.append(':').append(startUri.getPort());
+		}
+		sb.append('/');
+		return sb.toString();
+	}
+
+	/**
 	 * ブラウザに近い共通ヘッダをリクエストへ適用します。
 	 *
 	 * <p>Connectionヘッダは {@link HttpClient} の制限ヘッダのため設定しません
@@ -538,7 +584,7 @@ public class Crawler {
 		}
 		String referer = Configurations.REFERER;
 		if (referer == null || referer.isEmpty()) {
-			referer = startUri != null ? startUri.toString() : null;
+			referer = scopedReferer(uri);
 		}
 		if (referer != null && !referer.isEmpty()) {
 			builder.header("Referer", referer);
@@ -676,8 +722,17 @@ public class Crawler {
 		while (matcher.find()) {
 			String found = matcher.group();
 			// Trim punctuation that belongs to the surrounding markup/sentence.
-			while (!found.isEmpty() && ".,;)".indexOf(found.charAt(found.length() - 1)) >= 0) {
-				found = found.substring(0, found.length() - 1);
+			// A trailing ')' is trimmed only when it has no matching '(' inside
+			// the URL, so balanced parentheses in a path are preserved.
+			while (!found.isEmpty()) {
+				char last = found.charAt(found.length() - 1);
+				if (last == '.' || last == ',' || last == ';') {
+					found = found.substring(0, found.length() - 1);
+				} else if (last == ')' && countChar(found, ')') > countChar(found, '(')) {
+					found = found.substring(0, found.length() - 1);
+				} else {
+					break;
+				}
 			}
 			targets.add(found);
 		}
@@ -760,7 +815,7 @@ public class Crawler {
 	 * 走査前に {@code &amp;} は {@code &} へ、JSONエスケープの {@code \/} は {@code /} へ戻します。</p>
 	 */
 	private static final Pattern EMBEDDED_ABSOLUTE_URL = Pattern.compile(
-			"https?://(?:[A-Za-z0-9\\-._~:/?#\\[\\]@!$()*+,;=%]|&(?!quot;|lt;|gt;|#))+");
+			"https?://(?:[A-Za-z0-9\\-._~:/?#\\[\\]@!$()*+,;=%]|&(?!quot;|lt;|gt;|#))++");
 
 	/**
 	 * パスセグメント（ディレクトリ名）の最大文字数.
