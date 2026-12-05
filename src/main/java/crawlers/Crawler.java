@@ -1,13 +1,21 @@
 package crawlers;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
 import java.nio.charset.StandardCharsets;
+import java.nio.charset.UnsupportedCharsetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,8 +28,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 
-import org.jsoup.Connection;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
@@ -39,9 +50,21 @@ import utils.CrawlUtils;
 /**
  * Simple crawler that mirrors a site without altering server responses.
  *
+ * <p>HTTP transport uses {@link HttpClient} with HTTP/2. The previous
+ * Jsoup-based transport (HttpURLConnection) only speaks HTTP/1.1, and
+ * Cloudflare-fronted sites such as booth.pm answer HTTP/1.1 clients with
+ * a 403 managed challenge ("Just a moment...") regardless of headers.
+ * Jsoup is still used for HTML parsing only.</p>
+ *
  * @author cyrus
  */
 public class Crawler {
+
+	static {
+		// HttpClient treats Referer as a restricted header by default.
+		// Allow it so the crawler can keep sending the configured referer.
+		System.setProperty("jdk.httpclient.allowRestrictedHeaders", "referer");
+	}
 
 	/**
 	 * Starting URI.
@@ -82,6 +105,11 @@ public class Crawler {
 	 * Credential prompter used when a server asks for authentication.
 	 */
 	private final CredentialPrompter credentialPrompter;
+
+	/**
+	 * Shared HTTP client (HTTP/2 preferred).
+	 */
+	private final HttpClient httpClient;
 
 	/**
 	 * Cached Basic auth headers by scope (host/port + optional realm).
@@ -140,6 +168,11 @@ public class Crawler {
 		this.timeoutMillis = timeoutMillis;
 		this.overwrite = overwrite;
 		this.credentialPrompter = credentialPrompter != null ? credentialPrompter : new DefaultCredentialPrompter(null);
+		this.httpClient = HttpClient.newBuilder()
+				.version(HttpClient.Version.HTTP_2)
+				.connectTimeout(Duration.ofMillis(timeoutMillis))
+				.followRedirects(HttpClient.Redirect.NORMAL)
+				.build();
 	}
 
 	/**
@@ -193,53 +226,7 @@ public class Crawler {
 	 * @throws IOException 取得に失敗した場合
 	 */
 	private CrawlResult fetch(URI uri, int basicAuthAttempt) throws IOException {
-		applyRequestDelay();
-		Connection conn = Jsoup.connect(uri.toString())
-				.userAgent(userAgent)
-				.timeout(timeoutMillis)
-				.followRedirects(true)
-				.ignoreContentType(true)
-				.ignoreHttpErrors(true);
-
-		applyCommonHeaders(conn, uri);
-
-		String preemptiveAuth = resolvePreemptiveBasicAuth(uri);
-		if (preemptiveAuth != null) {
-			conn.header("Authorization", preemptiveAuth);
-		}
-
-		Connection.Response response = conn.execute();
-		cookieJar.putAll(response.cookies());
-		int status = response.statusCode();
-
-		if (status == 401 && CrawlUtils.isBasicAuthChallenge(response)
-				&& basicAuthAttempt < Configurations.MAX_BASIC_AUTH_RETRIES) {
-			String realm = CrawlUtils.parseBasicRealm(response.header("WWW-Authenticate"));
-			String authHeader = resolveOrPromptBasicAuth(uri, realm);
-			if (authHeader == null) {
-				throw new IOException("Basic auth cancelled for " + uri);
-			}
-			// Retry with provided credentials
-			return fetchWithAuthorization(uri, authHeader, basicAuthAttempt + 1, realm);
-		}
-
-		if (status >= 400) {
-			throw new IOException("HTTP " + status + " " + response.statusMessage() + " for " + uri);
-		}
-
-		byte[] body = response.bodyAsBytes();
-		String contentTypeHeader = response.contentType();
-		String contentType = contentTypeHeader != null ? contentTypeHeader : "";
-		String charsetName = response.charset();
-		Charset charset = charsetName != null ? Charset.forName(charsetName) : StandardCharsets.UTF_8;
-		Document document = null;
-		boolean isHtml = contentType.toLowerCase(Locale.ENGLISH).contains("text/html");
-		if (isHtml) {
-			try (ByteArrayInputStream in = new ByteArrayInputStream(body)) {
-				document = Jsoup.parse(in, charset.name(), uri.toString());
-			}
-		}
-		return new CrawlResult(body, contentType, charset, document, isHtml);
+		return doFetch(uri, null, basicAuthAttempt, null);
 	}
 
 	/**
@@ -257,25 +244,50 @@ public class Crawler {
 	 */
 	private CrawlResult fetchWithAuthorization(URI uri, String authorizationHeader, int basicAuthAttempt, String realm)
 			throws IOException {
+		return doFetch(uri, authorizationHeader, basicAuthAttempt, realm);
+	}
+
+	/**
+	 * 指定URIのコンテンツをHTTP/2で取得します。
+	 *
+	 * @param uri 取得対象URI
+	 * @param authorizationHeader 明示的に付与するAuthorizationヘッダ値（nullの場合はキャッシュから解決）
+	 * @param basicAuthAttempt BASIC認証の試行回数（内部再帰用）
+	 * @param realm 認証レルム（キャッシュクリア用、null可）
+	 * @return 取得結果
+	 * @throws IOException 取得に失敗した場合
+	 */
+	private CrawlResult doFetch(URI uri, String authorizationHeader, int basicAuthAttempt, String realm)
+			throws IOException {
 		applyRequestDelay();
-		Connection conn = Jsoup.connect(uri.toString())
-				.userAgent(userAgent)
-				.timeout(timeoutMillis)
-				.followRedirects(true)
-				.ignoreContentType(true)
-				.ignoreHttpErrors(true)
-				.header("Authorization", authorizationHeader);
+		HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
+				.timeout(Duration.ofMillis(timeoutMillis))
+				.GET();
+		applyCommonHeaders(builder, uri);
 
-		applyCommonHeaders(conn, uri);
-		Connection.Response response = conn.execute();
-		cookieJar.putAll(response.cookies());
+		String auth = authorizationHeader != null ? authorizationHeader : resolvePreemptiveBasicAuth(uri);
+		if (auth != null) {
+			builder.header("Authorization", auth);
+		}
 
+		HttpResponse<byte[]> response;
+		try {
+			response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while fetching " + uri, e);
+		}
+		storeCookies(response);
 		int status = response.statusCode();
-		if (status == 401 && CrawlUtils.isBasicAuthChallenge(response)
+		String wwwAuthenticate = response.headers().firstValue("WWW-Authenticate").orElse(null);
+
+		if (status == 401 && CrawlUtils.isBasicAuthChallenge(wwwAuthenticate)
 				&& basicAuthAttempt < Configurations.MAX_BASIC_AUTH_RETRIES) {
-			// Credentials likely wrong. Clear cached credentials for this scope and ask again.
-			clearBasicAuth(uri, realm);
-			String newRealm = CrawlUtils.parseBasicRealm(response.header("WWW-Authenticate"));
+			if (authorizationHeader != null) {
+				// Credentials likely wrong. Clear cached credentials for this scope and ask again.
+				clearBasicAuth(uri, realm);
+			}
+			String newRealm = CrawlUtils.parseBasicRealm(wwwAuthenticate);
 			String authHeader = resolveOrPromptBasicAuth(uri, newRealm);
 			if (authHeader == null) {
 				throw new IOException("Basic auth cancelled for " + uri);
@@ -284,14 +296,12 @@ public class Crawler {
 		}
 
 		if (status >= 400) {
-			throw new IOException("HTTP " + status + " " + response.statusMessage() + " for " + uri);
+			throw new IOException("HTTP " + status + " for " + uri);
 		}
 
-		byte[] body = response.bodyAsBytes();
-		String contentTypeHeader = response.contentType();
-		String contentType = contentTypeHeader != null ? contentTypeHeader : "";
-		String charsetName = response.charset();
-		Charset charset = charsetName != null ? Charset.forName(charsetName) : StandardCharsets.UTF_8;
+		byte[] body = decodeBody(response);
+		String contentType = response.headers().firstValue("Content-Type").orElse("");
+		Charset charset = parseCharset(contentType);
 		Document document = null;
 		boolean isHtml = contentType.toLowerCase(Locale.ENGLISH).contains("text/html");
 		if (isHtml) {
@@ -303,35 +313,108 @@ public class Crawler {
 	}
 
 	/**
-	 * ブラウザに近い共通ヘッダを接続へ適用します。
+	 * レスポンスのContent-Encoding（gzip/deflate）を展開します。
 	 */
-	private void applyCommonHeaders(Connection conn, URI uri) {
-		conn.header("Accept", Configurations.ACCEPT);
-		conn.header("Accept-Language", Configurations.ACCEPT_LANGUAGE);
-		conn.header("Accept-Encoding", Configurations.ACCEPT_ENCODING);
-		conn.header("Connection", "keep-alive");
-		conn.header("Keep-Alive", Configurations.KEEP_ALIVE);
-		conn.header("Upgrade-Insecure-Requests", "1");
-		conn.header("Sec-Fetch-Dest", Configurations.SEC_FETCH_DEST);
-		conn.header("Sec-Fetch-Mode", Configurations.SEC_FETCH_MODE);
-		conn.header("Sec-Fetch-Site", Configurations.SEC_FETCH_SITE);
-		conn.header("Sec-Fetch-User", Configurations.SEC_FETCH_USER);
-		conn.header("Sec-GPC", Configurations.SEC_GPC);
-		conn.header("Priority", Configurations.PRIORITY);
+	private byte[] decodeBody(HttpResponse<byte[]> response) throws IOException {
+		byte[] raw = response.body();
+		String encoding = response.headers().firstValue("Content-Encoding").orElse("")
+				.toLowerCase(Locale.ENGLISH);
+		if (raw == null || raw.length == 0 || encoding.isEmpty() || encoding.contains("identity")) {
+			return raw != null ? raw : new byte[0];
+		}
+		InputStream in = new ByteArrayInputStream(raw);
+		if (encoding.contains("gzip")) {
+			in = new GZIPInputStream(in);
+		} else if (encoding.contains("deflate")) {
+			in = new InflaterInputStream(in);
+		} else {
+			return raw;
+		}
+		try (InputStream stream = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+			byte[] buf = new byte[8192];
+			int n;
+			while ((n = stream.read(buf)) != -1) {
+				out.write(buf, 0, n);
+			}
+			return out.toByteArray();
+		}
+	}
+
+	/**
+	 * Content-Typeヘッダから文字コードを解決します（取得できない場合はUTF-8）。
+	 */
+	private Charset parseCharset(String contentType) {
+		if (contentType != null) {
+			for (String part : contentType.split(";")) {
+				String trimmed = part.trim();
+				if (trimmed.toLowerCase(Locale.ENGLISH).startsWith("charset=")) {
+					String name = trimmed.substring("charset=".length()).replace("\"", "").trim();
+					try {
+						return Charset.forName(name);
+					} catch (IllegalCharsetNameException | UnsupportedCharsetException e) {
+						return StandardCharsets.UTF_8;
+					}
+				}
+			}
+		}
+		return StandardCharsets.UTF_8;
+	}
+
+	/**
+	 * レスポンスのSet-Cookieをクッキージャーへ取り込みます。
+	 */
+	private void storeCookies(HttpResponse<?> response) {
+		for (String setCookie : response.headers().allValues("Set-Cookie")) {
+			if (setCookie == null) {
+				continue;
+			}
+			String pair = setCookie.split(";", 2)[0];
+			int eq = pair.indexOf('=');
+			if (eq > 0) {
+				cookieJar.put(pair.substring(0, eq).trim(), pair.substring(eq + 1).trim());
+			}
+		}
+	}
+
+	/**
+	 * ブラウザに近い共通ヘッダをリクエストへ適用します。
+	 *
+	 * <p>Connectionヘッダは {@link HttpClient} の制限ヘッダのため設定しません
+	 * （接続管理はHttpClient側で行われます）。</p>
+	 */
+	private void applyCommonHeaders(HttpRequest.Builder builder, URI uri) {
+		builder.header("User-Agent", userAgent);
+		builder.header("Accept", Configurations.ACCEPT);
+		builder.header("Accept-Language", Configurations.ACCEPT_LANGUAGE);
+		builder.header("Accept-Encoding", Configurations.ACCEPT_ENCODING);
+		builder.header("Upgrade-Insecure-Requests", "1");
+		builder.header("Sec-Fetch-Dest", Configurations.SEC_FETCH_DEST);
+		builder.header("Sec-Fetch-Mode", Configurations.SEC_FETCH_MODE);
+		builder.header("Sec-Fetch-Site", Configurations.SEC_FETCH_SITE);
+		builder.header("Sec-Fetch-User", Configurations.SEC_FETCH_USER);
+		builder.header("Sec-GPC", Configurations.SEC_GPC);
+		builder.header("Priority", Configurations.PRIORITY);
 		if (Configurations.SEND_ALT_USED && uri != null && uri.getHost() != null) {
-			conn.header("Alt-Used", uri.getHost());
+			builder.header("Alt-Used", uri.getHost());
 		}
-		if (startUri != null) {
-			conn.referrer(startUri.toString());
+		String referer = Configurations.REFERER;
+		if (referer == null || referer.isEmpty()) {
+			referer = startUri != null ? startUri.toString() : null;
 		}
-		if (Configurations.REFERER != null && !Configurations.REFERER.isEmpty()) {
-			conn.header("Referer", Configurations.REFERER);
-		}
-		if (!cookieJar.isEmpty()) {
-			conn.cookies(cookieJar);
+		if (referer != null && !referer.isEmpty()) {
+			builder.header("Referer", referer);
 		}
 		if (Configurations.EXTRA_COOKIE != null && !Configurations.EXTRA_COOKIE.trim().isEmpty()) {
-			conn.header("Cookie", Configurations.EXTRA_COOKIE.trim());
+			builder.header("Cookie", Configurations.EXTRA_COOKIE.trim());
+		} else if (!cookieJar.isEmpty()) {
+			StringBuilder sb = new StringBuilder();
+			for (Map.Entry<String, String> entry : cookieJar.entrySet()) {
+				if (sb.length() > 0) {
+					sb.append("; ");
+				}
+				sb.append(entry.getKey()).append('=').append(entry.getValue());
+			}
+			builder.header("Cookie", sb.toString());
 		}
 	}
 
@@ -450,6 +533,13 @@ public class Crawler {
 			String url = isHrefLink ? el.attr("abs:href") : el.attr("abs:src");
 			targets.add(url);
 		}
+		// JS描画前提のページ（BOOTH等）では商品リンクが<a href>ではなく
+		// 埋め込みJSON内に絶対URLで含まれるだけのことがあるため、
+		// HTML本文中の絶対URLも候補に加える（同一ホスト／静的アセット判定は下記で共通）。
+		Matcher matcher = EMBEDDED_ABSOLUTE_URL.matcher(new String(result.body, result.charset));
+		while (matcher.find()) {
+			targets.add(matcher.group());
+		}
 		for (String url : targets) {
 			URI candidate = normalize(url);
 			if (candidate == null) {
@@ -519,6 +609,15 @@ public class Crawler {
 			return null;
 		}
 	}
+
+	/**
+	 * HTML本文（埋め込みJSON等）から絶対URLを抽出するためのパターン.
+	 *
+	 * <p>{@code &} で止めることで、HTMLエスケープされた区切り（{@code &quot;}等）を
+	 * URLの一部として取り込まないようにします。</p>
+	 */
+	private static final Pattern EMBEDDED_ABSOLUTE_URL =
+			Pattern.compile("https?://[A-Za-z0-9\\-._~:/?#\\[\\]@!$'()*+,;=%]+");
 
 	/**
 	 * パスセグメント（ディレクトリ名）の最大文字数.

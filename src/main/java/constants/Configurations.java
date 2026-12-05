@@ -88,7 +88,7 @@ public interface Configurations {
 	/**
 	 * Accept-Encoding ヘッダ.
 	 */
-	String ACCEPT_ENCODING = "gzip, deflate, br, zstd";
+	String ACCEPT_ENCODING = "gzip, deflate";
 
 	/**
 	 * Sec-GPC ヘッダ.

@@ -8,8 +8,6 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.jsoup.Connection;
-
 /**
  * Crawl utils.
  * 
@@ -44,18 +42,14 @@ public class CrawlUtils {
 	/**
 	 * レスポンスがBASIC認証のチャレンジかどうかを判定します。
 	 *
-	 * @param response HTTPレスポンス
+	 * @param wwwAuthenticateHeader WWW-Authenticateヘッダ値
 	 * @return BASIC認証チャレンジの場合はtrue
 	 */
-	public static boolean isBasicAuthChallenge(Connection.Response response) {
-		if (response == null) {
+	public static boolean isBasicAuthChallenge(String wwwAuthenticateHeader) {
+		if (wwwAuthenticateHeader == null) {
 			return false;
 		}
-		String header = response.header("WWW-Authenticate");
-		if (header == null) {
-			return false;
-		}
-		return Pattern.compile("(?i)\\bbasic\\b").matcher(header).find();
+		return Pattern.compile("(?i)\\bbasic\\b").matcher(wwwAuthenticateHeader).find();
 	}
 
 	/**
