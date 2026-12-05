@@ -68,7 +68,7 @@ public interface Configurations {
 	/**
 	 * Referer ヘッダ.
 	 */
-	String REFERER = "https://booth.pm/";
+	String REFERER = "";
 
 	/**
 	 * Sec-Fetch-Dest ヘッダ.
