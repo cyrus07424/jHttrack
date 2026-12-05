@@ -1,13 +1,23 @@
 package crawlers;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
 import java.nio.charset.StandardCharsets;
+import java.nio.charset.UnsupportedCharsetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,8 +30,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 
-import org.jsoup.Connection;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
@@ -38,6 +52,12 @@ import utils.CrawlUtils;
 
 /**
  * Simple crawler that mirrors a site without altering server responses.
+ *
+ * <p>HTTP transport uses {@link HttpClient} with HTTP/2. The previous
+ * Jsoup-based transport (HttpURLConnection) only speaks HTTP/1.1, and
+ * Cloudflare-fronted sites such as booth.pm answer HTTP/1.1 clients with
+ * a 403 managed challenge ("Just a moment...") regardless of headers.
+ * Jsoup is still used for HTML parsing only.</p>
  *
  * @author cyrus
  */
@@ -84,6 +104,11 @@ public class Crawler {
 	private final CredentialPrompter credentialPrompter;
 
 	/**
+	 * Shared HTTP client (HTTP/2 preferred).
+	 */
+	private final HttpClient httpClient;
+
+	/**
 	 * Cached Basic auth headers by scope (host/port + optional realm).
 	 */
 	private final Map<AuthScope, String> basicAuthCache = new HashMap<>();
@@ -94,9 +119,27 @@ public class Crawler {
 	private final Set<URI> visited = new HashSet<>();
 
 	/**
-	 * Shared cookies across requests to preserve session state.
+	 * リダイレクトを手動で辿る際の最大ホップ数.
 	 */
-	private final Map<String, String> cookieJar = new HashMap<>();
+	private static final int MAX_REDIRECTS = 10;
+
+	/**
+	 * 本文受信の期限切れ時にストリームを閉じるためのウォッチドッグ.
+	 */
+	private static final java.util.concurrent.ScheduledExecutorService BODY_WATCHDOG =
+			java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+				Thread t = new Thread(r, "jhttrack-body-watchdog");
+				t.setDaemon(true);
+				return t;
+			});
+
+	/**
+	 * 1レスポンスあたりのボディ最大サイズ（バイト）.
+	 *
+	 * <p>巨大なメディア等でヒープを使い切らないための上限です。超過した場合は
+	 * 取得失敗として扱い、切り詰めたファイルは保存しません。</p>
+	 */
+	private static final long MAX_BODY_BYTES = 256L * 1024 * 1024;
 
 	/**
 	 * クローラを生成します。
@@ -132,7 +175,7 @@ public class Crawler {
 	 */
 	public Crawler(URI startUri, Path outputRoot, int maxDepth, boolean sameHostOnly, String userAgent,
 			int timeoutMillis, boolean overwrite, CredentialPrompter credentialPrompter) {
-		this.startUri = CrawlUtils.toInternetArchiveRaw(startUri);
+		this.startUri = stripFragment(CrawlUtils.toInternetArchiveRaw(startUri));
 		this.outputRoot = outputRoot;
 		this.maxDepth = maxDepth;
 		this.sameHostOnly = sameHostOnly;
@@ -140,6 +183,33 @@ public class Crawler {
 		this.timeoutMillis = timeoutMillis;
 		this.overwrite = overwrite;
 		this.credentialPrompter = credentialPrompter != null ? credentialPrompter : new DefaultCredentialPrompter(null);
+		HttpClient.Builder clientBuilder = HttpClient.newBuilder()
+				.version(HttpClient.Version.HTTP_2)
+				// Redirects are followed manually in doFetch so that cookies are
+				// carried through every hop and credentials are never forwarded
+				// to a different origin.
+				.followRedirects(HttpClient.Redirect.NEVER)
+				.cookieHandler(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
+		if (timeoutMillis > 0) {
+			clientBuilder.connectTimeout(Duration.ofMillis(timeoutMillis));
+		}
+		this.httpClient = clientBuilder.build();
+	}
+
+	/**
+	 * URIからフラグメント（#...）を取り除きます。
+	 *
+	 * <p>{@link HttpRequest} はフラグメント付きURIを受け付けないため、開始URI用に正規化します。</p>
+	 */
+	private static URI stripFragment(URI uri) {
+		if (uri == null || uri.getFragment() == null) {
+			return uri;
+		}
+		// Cut the raw string at '#' so percent-escapes stay intact
+		// (rebuilding from decoded components would rewrite %2F etc.).
+		String raw = uri.toString();
+		int hash = raw.indexOf('#');
+		return hash < 0 ? uri : URI.create(raw.substring(0, hash));
 	}
 
 	/**
@@ -165,6 +235,10 @@ public class Crawler {
 					enqueueLinks(queue, result, task.depth + 1);
 				}
 			} catch (IOException e) {
+				if (Thread.currentThread().isInterrupted()) {
+					System.err.println("Crawl interrupted at " + uri);
+					break;
+				}
 				System.err.println("Failed to fetch " + uri + " : " + e.getMessage());
 			}
 		}
@@ -193,53 +267,7 @@ public class Crawler {
 	 * @throws IOException 取得に失敗した場合
 	 */
 	private CrawlResult fetch(URI uri, int basicAuthAttempt) throws IOException {
-		applyRequestDelay();
-		Connection conn = Jsoup.connect(uri.toString())
-				.userAgent(userAgent)
-				.timeout(timeoutMillis)
-				.followRedirects(true)
-				.ignoreContentType(true)
-				.ignoreHttpErrors(true);
-
-		applyCommonHeaders(conn, uri);
-
-		String preemptiveAuth = resolvePreemptiveBasicAuth(uri);
-		if (preemptiveAuth != null) {
-			conn.header("Authorization", preemptiveAuth);
-		}
-
-		Connection.Response response = conn.execute();
-		cookieJar.putAll(response.cookies());
-		int status = response.statusCode();
-
-		if (status == 401 && CrawlUtils.isBasicAuthChallenge(response)
-				&& basicAuthAttempt < Configurations.MAX_BASIC_AUTH_RETRIES) {
-			String realm = CrawlUtils.parseBasicRealm(response.header("WWW-Authenticate"));
-			String authHeader = resolveOrPromptBasicAuth(uri, realm);
-			if (authHeader == null) {
-				throw new IOException("Basic auth cancelled for " + uri);
-			}
-			// Retry with provided credentials
-			return fetchWithAuthorization(uri, authHeader, basicAuthAttempt + 1, realm);
-		}
-
-		if (status >= 400) {
-			throw new IOException("HTTP " + status + " " + response.statusMessage() + " for " + uri);
-		}
-
-		byte[] body = response.bodyAsBytes();
-		String contentTypeHeader = response.contentType();
-		String contentType = contentTypeHeader != null ? contentTypeHeader : "";
-		String charsetName = response.charset();
-		Charset charset = charsetName != null ? Charset.forName(charsetName) : StandardCharsets.UTF_8;
-		Document document = null;
-		boolean isHtml = contentType.toLowerCase(Locale.ENGLISH).contains("text/html");
-		if (isHtml) {
-			try (ByteArrayInputStream in = new ByteArrayInputStream(body)) {
-				document = Jsoup.parse(in, charset.name(), uri.toString());
-			}
-		}
-		return new CrawlResult(body, contentType, charset, document, isHtml);
+		return doFetch(uri, null, basicAuthAttempt, null);
 	}
 
 	/**
@@ -257,81 +285,315 @@ public class Crawler {
 	 */
 	private CrawlResult fetchWithAuthorization(URI uri, String authorizationHeader, int basicAuthAttempt, String realm)
 			throws IOException {
-		applyRequestDelay();
-		Connection conn = Jsoup.connect(uri.toString())
-				.userAgent(userAgent)
-				.timeout(timeoutMillis)
-				.followRedirects(true)
-				.ignoreContentType(true)
-				.ignoreHttpErrors(true)
-				.header("Authorization", authorizationHeader);
-
-		applyCommonHeaders(conn, uri);
-		Connection.Response response = conn.execute();
-		cookieJar.putAll(response.cookies());
-
-		int status = response.statusCode();
-		if (status == 401 && CrawlUtils.isBasicAuthChallenge(response)
-				&& basicAuthAttempt < Configurations.MAX_BASIC_AUTH_RETRIES) {
-			// Credentials likely wrong. Clear cached credentials for this scope and ask again.
-			clearBasicAuth(uri, realm);
-			String newRealm = CrawlUtils.parseBasicRealm(response.header("WWW-Authenticate"));
-			String authHeader = resolveOrPromptBasicAuth(uri, newRealm);
-			if (authHeader == null) {
-				throw new IOException("Basic auth cancelled for " + uri);
-			}
-			return fetchWithAuthorization(uri, authHeader, basicAuthAttempt + 1, newRealm);
-		}
-
-		if (status >= 400) {
-			throw new IOException("HTTP " + status + " " + response.statusMessage() + " for " + uri);
-		}
-
-		byte[] body = response.bodyAsBytes();
-		String contentTypeHeader = response.contentType();
-		String contentType = contentTypeHeader != null ? contentTypeHeader : "";
-		String charsetName = response.charset();
-		Charset charset = charsetName != null ? Charset.forName(charsetName) : StandardCharsets.UTF_8;
-		Document document = null;
-		boolean isHtml = contentType.toLowerCase(Locale.ENGLISH).contains("text/html");
-		if (isHtml) {
-			try (ByteArrayInputStream in = new ByteArrayInputStream(body)) {
-				document = Jsoup.parse(in, charset.name(), uri.toString());
-			}
-		}
-		return new CrawlResult(body, contentType, charset, document, isHtml);
+		return doFetch(uri, authorizationHeader, basicAuthAttempt, realm);
 	}
 
 	/**
-	 * ブラウザに近い共通ヘッダを接続へ適用します。
+	 * 指定URIのコンテンツをHTTP/2で取得します。
+	 *
+	 * <p>リダイレクトは手動で辿ります。各ホップでCookieが保持され（{@link CookieManager}）、
+	 * 別オリジンへの転送時にAuthorizationを引き継がないためです。</p>
+	 *
+	 * @param uri 取得対象URI
+	 * @param authorizationHeader 明示的に付与するAuthorizationヘッダ値（nullの場合はキャッシュから解決）
+	 * @param basicAuthAttempt BASIC認証の試行回数（内部再帰用）
+	 * @param realm 認証レルム（キャッシュクリア用、null可）
+	 * @return 取得結果
+	 * @throws IOException 取得に失敗した場合
 	 */
-	private void applyCommonHeaders(Connection conn, URI uri) {
-		conn.header("Accept", Configurations.ACCEPT);
-		conn.header("Accept-Language", Configurations.ACCEPT_LANGUAGE);
-		conn.header("Accept-Encoding", Configurations.ACCEPT_ENCODING);
-		conn.header("Connection", "keep-alive");
-		conn.header("Keep-Alive", Configurations.KEEP_ALIVE);
-		conn.header("Upgrade-Insecure-Requests", "1");
-		conn.header("Sec-Fetch-Dest", Configurations.SEC_FETCH_DEST);
-		conn.header("Sec-Fetch-Mode", Configurations.SEC_FETCH_MODE);
-		conn.header("Sec-Fetch-Site", Configurations.SEC_FETCH_SITE);
-		conn.header("Sec-Fetch-User", Configurations.SEC_FETCH_USER);
-		conn.header("Sec-GPC", Configurations.SEC_GPC);
-		conn.header("Priority", Configurations.PRIORITY);
+	private CrawlResult doFetch(URI uri, String authorizationHeader, int basicAuthAttempt, String realm)
+			throws IOException {
+		URI current = uri;
+		String auth = authorizationHeader;
+		for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+			applyRequestDelay();
+			HttpRequest.Builder builder = HttpRequest.newBuilder(current);
+			if (timeoutMillis > 0) {
+				builder.timeout(Duration.ofMillis(timeoutMillis));
+			}
+			builder.GET();
+			applyCommonHeaders(builder, current);
+
+			String sentAuth = auth != null ? auth : resolvePreemptiveBasicAuth(current);
+			if (sentAuth != null) {
+				builder.header("Authorization", sentAuth);
+			}
+
+			long deadlineNanos = timeoutMillis > 0
+					? System.nanoTime() + Duration.ofMillis(timeoutMillis).toNanos()
+					: Long.MAX_VALUE;
+			HttpResponse<InputStream> response;
+			try {
+				response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new IOException("Interrupted while fetching " + current, e);
+			}
+			int status = response.statusCode();
+
+			// Redirect: follow manually, forwarding credentials only to the same origin.
+			String location = response.headers().firstValue("Location").orElse(null);
+			if (status >= 300 && status < 400 && location != null && !location.trim().isEmpty()) {
+				closeQuietly(response.body());
+				if (hop == MAX_REDIRECTS) {
+					throw new IOException("Too many redirects for " + uri);
+				}
+				URI next;
+				try {
+					next = current.resolve(location.trim());
+				} catch (IllegalArgumentException e) {
+					throw new IOException("Invalid redirect location '" + location + "' for " + current, e);
+				}
+				if (!CrawlUtils.isHttp(next)) {
+					throw new IOException("Unsupported redirect scheme for " + next);
+				}
+				if (!sameOrigin(current, next)) {
+					auth = null;
+				}
+				current = next;
+				continue;
+			}
+
+			List<String> wwwAuthValues = response.headers().allValues("WWW-Authenticate");
+			String wwwAuthenticate = wwwAuthValues.isEmpty() ? null : String.join(", ", wwwAuthValues);
+			if (status == 401 && CrawlUtils.isBasicAuthChallenge(wwwAuthenticate)
+					&& basicAuthAttempt < Configurations.MAX_BASIC_AUTH_RETRIES) {
+				closeQuietly(response.body());
+				if (sentAuth != null) {
+					// Credentials were sent and rejected. Clear them so the prompt
+					// does not hand back the same rejected credentials.
+					clearBasicAuth(current, realm);
+					clearBasicAuth(current, CrawlUtils.parseBasicRealm(wwwAuthenticate));
+				}
+				String newRealm = CrawlUtils.parseBasicRealm(wwwAuthenticate);
+				String authHeader = resolveOrPromptBasicAuth(current, newRealm);
+				if (authHeader == null) {
+					throw new IOException("Basic auth cancelled for " + current);
+				}
+				// Retry the URI that actually issued the challenge. After a
+				// cross-origin redirect that is 'current', not the original 'uri';
+				// sending the new credentials to 'uri' would leak them.
+				return fetchWithAuthorization(current, authHeader, basicAuthAttempt + 1, newRealm);
+			}
+
+			if (status >= 400) {
+				closeQuietly(response.body());
+				throw new IOException("HTTP " + status + " for " + current);
+			}
+
+			byte[] body;
+			if (timeoutMillis > 0) {
+				// A blocking read does not notice the deadline by itself, so close
+				// the stream when it passes; the read then fails with IOException.
+				long remainingMillis = Math.max(1L,
+						Duration.ofNanos(deadlineNanos - System.nanoTime()).toMillis());
+				java.util.concurrent.ScheduledFuture<?> watchdog = BODY_WATCHDOG.schedule(() -> {
+					closeQuietly(response.body());
+				}, remainingMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+				try {
+					body = readBody(response, deadlineNanos, current);
+				} finally {
+					watchdog.cancel(false);
+				}
+			} else {
+				body = readBody(response, deadlineNanos, current);
+			}
+			String contentType = response.headers().firstValue("Content-Type").orElse("");
+			Charset charset = parseCharset(contentType);
+			Document document = null;
+			boolean isHtml = contentType.toLowerCase(Locale.ENGLISH).contains("text/html");
+			if (isHtml) {
+				try (ByteArrayInputStream in = new ByteArrayInputStream(body)) {
+					document = Jsoup.parse(in, charset.name(), current.toString());
+				}
+			}
+			return new CrawlResult(body, contentType, charset, document, isHtml);
+		}
+		throw new IOException("Too many redirects for " + uri);
+	}
+
+	/**
+	 * 文字列中の文字の出現回数を数えます。
+	 */
+	private static int countChar(String value, char c) {
+		int count = 0;
+		for (int i = 0; i < value.length(); i++) {
+			if (value.charAt(i) == c) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	/**
+	 * 2つのURIが同一オリジン（scheme/host/port）かどうかを判定します。
+	 */
+	private boolean sameOrigin(URI a, URI b) {
+		if (a == null || b == null) {
+			return false;
+		}
+		String schemeA = a.getScheme() != null ? a.getScheme().toLowerCase(Locale.ENGLISH) : "";
+		String schemeB = b.getScheme() != null ? b.getScheme().toLowerCase(Locale.ENGLISH) : "";
+		String hostA = a.getHost() != null ? a.getHost().toLowerCase(Locale.ENGLISH) : "";
+		String hostB = b.getHost() != null ? b.getHost().toLowerCase(Locale.ENGLISH) : "";
+		int portA = a.getPort() != -1 ? a.getPort() : CrawlUtils.defaultPortForScheme(schemeA);
+		int portB = b.getPort() != -1 ? b.getPort() : CrawlUtils.defaultPortForScheme(schemeB);
+		return schemeA.equals(schemeB) && hostA.equals(hostB) && portA == portB;
+	}
+
+	/**
+	 * レスポンスボディを読み切ります。
+	 *
+	 * <p>Content-Encoding（gzip/deflate）を展開しつつ、サイズ上限
+	 * {@value #MAX_BODY_BYTES} バイトと、リクエスト開始からの期限
+	 * （timeoutMillis）を守ります。deflateはzlib形式とraw DEFLATE形式の
+	 * 両方に対応します（raw形式の再試行のため、この場合のみ原バイトを保持します）。</p>
+	 */
+	private byte[] readBody(HttpResponse<InputStream> response, long deadlineNanos, URI uri) throws IOException {
+		String encoding = response.headers().firstValue("Content-Encoding").orElse("")
+				.toLowerCase(Locale.ENGLISH);
+		try (InputStream rawStream = response.body()) {
+			if (encoding.contains("deflate")) {
+				byte[] raw = readAllLimited(rawStream, deadlineNanos, uri);
+				try {
+					return readAllLimited(new InflaterInputStream(new ByteArrayInputStream(raw)),
+							deadlineNanos, uri);
+				} catch (IOException e) {
+					// Retry as raw DEFLATE (no zlib header), as served by some servers.
+					return readAllLimited(
+							new InflaterInputStream(new ByteArrayInputStream(raw), new Inflater(true)),
+							deadlineNanos, uri);
+				}
+			}
+			InputStream in = rawStream;
+			if (encoding.contains("gzip")) {
+				in = new GZIPInputStream(rawStream);
+			}
+			return readAllLimited(in, deadlineNanos, uri);
+		}
+	}
+
+	/**
+	 * ストリームを上限と期限を守りながら読み切ります。
+	 */
+	private byte[] readAllLimited(InputStream in, long deadlineNanos, URI uri) throws IOException {
+		try (InputStream stream = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+			byte[] buf = new byte[8192];
+			long total = 0;
+			int n;
+			while ((n = stream.read(buf)) != -1) {
+				total += n;
+				if (total > MAX_BODY_BYTES) {
+					throw new IOException("Response body exceeds " + MAX_BODY_BYTES + " bytes for " + uri);
+				}
+				if (System.nanoTime() > deadlineNanos) {
+					throw new IOException("Timed out reading body for " + uri);
+				}
+				out.write(buf, 0, n);
+			}
+			return out.toByteArray();
+		}
+	}
+
+	/**
+	 * ストリームを静かに閉じます。
+	 */
+	private void closeQuietly(InputStream in) {
+		if (in != null) {
+			try {
+				in.close();
+			} catch (IOException e) {
+				// ignore
+			}
+		}
+	}
+
+	/**
+	 * Content-Typeヘッダから文字コードを解決します（取得できない場合はUTF-8）。
+	 */
+	private Charset parseCharset(String contentType) {
+		if (contentType != null) {
+			for (String part : contentType.split(";")) {
+				String trimmed = part.trim();
+				if (trimmed.toLowerCase(Locale.ENGLISH).startsWith("charset=")) {
+					String name = trimmed.substring("charset=".length()).replace("\"", "").trim();
+					try {
+						return Charset.forName(name);
+					} catch (IllegalCharsetNameException | UnsupportedCharsetException e) {
+						return StandardCharsets.UTF_8;
+					}
+				}
+			}
+		}
+		return StandardCharsets.UTF_8;
+	}
+
+	/**
+	 * 開始URLをRefererとして使う際の値を、送信先に応じて制限します。
+	 *
+	 * <p>同一オリジン宛ては開始URLそのまま、別オリジン宛てはオリジン部分のみ、
+	 * HTTPSの開始URLからHTTP宛てへは送りません（開始URLのクエリ等の秘密情報を
+	 * 外部へ漏らさないため）。</p>
+	 */
+	private String scopedReferer(URI target) {
+		if (startUri == null || target == null) {
+			return null;
+		}
+		if (sameOrigin(startUri, target)) {
+			return startUri.toString();
+		}
+		String startScheme = startUri.getScheme() != null
+				? startUri.getScheme().toLowerCase(Locale.ENGLISH) : "";
+		String targetScheme = target.getScheme() != null
+				? target.getScheme().toLowerCase(Locale.ENGLISH) : "";
+		if ("https".equals(startScheme) && !"https".equals(targetScheme)) {
+			return null;
+		}
+		if (startUri.getHost() == null) {
+			return null;
+		}
+		StringBuilder sb = new StringBuilder();
+		sb.append(startScheme).append("://").append(startUri.getHost());
+		if (startUri.getPort() != -1) {
+			sb.append(':').append(startUri.getPort());
+		}
+		sb.append('/');
+		return sb.toString();
+	}
+
+	/**
+	 * ブラウザに近い共通ヘッダをリクエストへ適用します。
+	 *
+	 * <p>Connectionヘッダは {@link HttpClient} の制限ヘッダのため設定しません
+	 * （接続管理はHttpClient側で行われます）。</p>
+	 */
+	private void applyCommonHeaders(HttpRequest.Builder builder, URI uri) {
+		builder.header("User-Agent", userAgent);
+		builder.header("Accept", Configurations.ACCEPT);
+		builder.header("Accept-Language", Configurations.ACCEPT_LANGUAGE);
+		builder.header("Accept-Encoding", Configurations.ACCEPT_ENCODING);
+		builder.header("Upgrade-Insecure-Requests", "1");
+		builder.header("Sec-Fetch-Dest", Configurations.SEC_FETCH_DEST);
+		builder.header("Sec-Fetch-Mode", Configurations.SEC_FETCH_MODE);
+		builder.header("Sec-Fetch-Site", Configurations.SEC_FETCH_SITE);
+		builder.header("Sec-Fetch-User", Configurations.SEC_FETCH_USER);
+		builder.header("Sec-GPC", Configurations.SEC_GPC);
+		builder.header("Priority", Configurations.PRIORITY);
 		if (Configurations.SEND_ALT_USED && uri != null && uri.getHost() != null) {
-			conn.header("Alt-Used", uri.getHost());
+			builder.header("Alt-Used", uri.getHost());
 		}
-		if (startUri != null) {
-			conn.referrer(startUri.toString());
+		String referer = Configurations.REFERER;
+		if (referer == null || referer.isEmpty()) {
+			referer = scopedReferer(uri);
 		}
-		if (Configurations.REFERER != null && !Configurations.REFERER.isEmpty()) {
-			conn.header("Referer", Configurations.REFERER);
+		if (referer != null && !referer.isEmpty()) {
+			builder.header("Referer", referer);
 		}
-		if (!cookieJar.isEmpty()) {
-			conn.cookies(cookieJar);
-		}
+		// Session cookies are handled by the client's CookieManager (scoped per
+		// host and carried through redirects). EXTRA_COOKIE is an additional
+		// manually configured cookie and is sent alongside them, not instead of them.
 		if (Configurations.EXTRA_COOKIE != null && !Configurations.EXTRA_COOKIE.trim().isEmpty()) {
-			conn.header("Cookie", Configurations.EXTRA_COOKIE.trim());
+			builder.header("Cookie", Configurations.EXTRA_COOKIE.trim());
 		}
 	}
 
@@ -450,6 +712,30 @@ public class Crawler {
 			String url = isHrefLink ? el.attr("abs:href") : el.attr("abs:src");
 			targets.add(url);
 		}
+		// JS描画前提のページ（BOOTH等）では商品リンクが<a href>ではなく
+		// 埋め込みJSON内に絶対URLで含まれるだけのことがあるため、
+		// HTML本文中の絶対URLも候補に加える（同一ホスト／静的アセット判定は下記で共通）。
+		String scanText = new String(result.body, result.charset)
+				.replace("\\/", "/")
+				.replace("&amp;", "&");
+		Matcher matcher = EMBEDDED_ABSOLUTE_URL.matcher(scanText);
+		while (matcher.find()) {
+			String found = matcher.group();
+			// Trim punctuation that belongs to the surrounding markup/sentence.
+			// A trailing ')' is trimmed only when it has no matching '(' inside
+			// the URL, so balanced parentheses in a path are preserved.
+			while (!found.isEmpty()) {
+				char last = found.charAt(found.length() - 1);
+				if (last == '.' || last == ',' || last == ';') {
+					found = found.substring(0, found.length() - 1);
+				} else if (last == ')' && countChar(found, ')') > countChar(found, '(')) {
+					found = found.substring(0, found.length() - 1);
+				} else {
+					break;
+				}
+			}
+			targets.add(found);
+		}
 		for (String url : targets) {
 			URI candidate = normalize(url);
 			if (candidate == null) {
@@ -519,6 +805,17 @@ public class Crawler {
 			return null;
 		}
 	}
+
+	/**
+	 * HTML本文（埋め込みJSON等）から絶対URLを抽出するためのパターン.
+	 *
+	 * <p>クエリ区切りの {@code &} は含めますが、HTMLエンティティ
+	 * （{@code &quot;} {@code &lt;} {@code &gt;} {@code &#...;}）の開始となる
+	 * {@code &} では止めることで、エスケープされた区切りを取り込まないようにします。
+	 * 走査前に {@code &amp;} は {@code &} へ、JSONエスケープの {@code \/} は {@code /} へ戻します。</p>
+	 */
+	private static final Pattern EMBEDDED_ABSOLUTE_URL = Pattern.compile(
+			"https?://(?:[A-Za-z0-9\\-._~:/?#\\[\\]@!$()*+,;=%]|&(?!quot;|lt;|gt;|#))++");
 
 	/**
 	 * パスセグメント（ディレクトリ名）の最大文字数.
