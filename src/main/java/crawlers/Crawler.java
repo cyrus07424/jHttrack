@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ThreadLocalRandom;
 
 import org.jsoup.Connection;
 import org.jsoup.Jsoup;
@@ -91,6 +92,11 @@ public class Crawler {
 	 * Set of visited URIs.
 	 */
 	private final Set<URI> visited = new HashSet<>();
+
+	/**
+	 * Shared cookies across requests to preserve session state.
+	 */
+	private final Map<String, String> cookieJar = new HashMap<>();
 
 	/**
 	 * クローラを生成します。
@@ -187,6 +193,7 @@ public class Crawler {
 	 * @throws IOException 取得に失敗した場合
 	 */
 	private CrawlResult fetch(URI uri, int basicAuthAttempt) throws IOException {
+		applyRequestDelay();
 		Connection conn = Jsoup.connect(uri.toString())
 				.userAgent(userAgent)
 				.timeout(timeoutMillis)
@@ -194,12 +201,15 @@ public class Crawler {
 				.ignoreContentType(true)
 				.ignoreHttpErrors(true);
 
+		applyCommonHeaders(conn, uri);
+
 		String preemptiveAuth = resolvePreemptiveBasicAuth(uri);
 		if (preemptiveAuth != null) {
 			conn.header("Authorization", preemptiveAuth);
 		}
 
 		Connection.Response response = conn.execute();
+		cookieJar.putAll(response.cookies());
 		int status = response.statusCode();
 
 		if (status == 401 && CrawlUtils.isBasicAuthChallenge(response)
@@ -247,14 +257,18 @@ public class Crawler {
 	 */
 	private CrawlResult fetchWithAuthorization(URI uri, String authorizationHeader, int basicAuthAttempt, String realm)
 			throws IOException {
-		Connection.Response response = Jsoup.connect(uri.toString())
+		applyRequestDelay();
+		Connection conn = Jsoup.connect(uri.toString())
 				.userAgent(userAgent)
 				.timeout(timeoutMillis)
 				.followRedirects(true)
 				.ignoreContentType(true)
 				.ignoreHttpErrors(true)
-				.header("Authorization", authorizationHeader)
-				.execute();
+				.header("Authorization", authorizationHeader);
+
+		applyCommonHeaders(conn, uri);
+		Connection.Response response = conn.execute();
+		cookieJar.putAll(response.cookies());
 
 		int status = response.statusCode();
 		if (status == 401 && CrawlUtils.isBasicAuthChallenge(response)
@@ -286,6 +300,55 @@ public class Crawler {
 			}
 		}
 		return new CrawlResult(body, contentType, charset, document, isHtml);
+	}
+
+	/**
+	 * ブラウザに近い共通ヘッダを接続へ適用します。
+	 */
+	private void applyCommonHeaders(Connection conn, URI uri) {
+		conn.header("Accept", Configurations.ACCEPT);
+		conn.header("Accept-Language", Configurations.ACCEPT_LANGUAGE);
+		conn.header("Accept-Encoding", Configurations.ACCEPT_ENCODING);
+		conn.header("Connection", "keep-alive");
+		conn.header("Keep-Alive", Configurations.KEEP_ALIVE);
+		conn.header("Upgrade-Insecure-Requests", "1");
+		conn.header("Sec-Fetch-Dest", Configurations.SEC_FETCH_DEST);
+		conn.header("Sec-Fetch-Mode", Configurations.SEC_FETCH_MODE);
+		conn.header("Sec-Fetch-Site", Configurations.SEC_FETCH_SITE);
+		conn.header("Sec-Fetch-User", Configurations.SEC_FETCH_USER);
+		conn.header("Sec-GPC", Configurations.SEC_GPC);
+		conn.header("Priority", Configurations.PRIORITY);
+		if (Configurations.SEND_ALT_USED && uri != null && uri.getHost() != null) {
+			conn.header("Alt-Used", uri.getHost());
+		}
+		if (startUri != null) {
+			conn.referrer(startUri.toString());
+		}
+		if (Configurations.REFERER != null && !Configurations.REFERER.isEmpty()) {
+			conn.header("Referer", Configurations.REFERER);
+		}
+		if (!cookieJar.isEmpty()) {
+			conn.cookies(cookieJar);
+		}
+		if (Configurations.EXTRA_COOKIE != null && !Configurations.EXTRA_COOKIE.trim().isEmpty()) {
+			conn.header("Cookie", Configurations.EXTRA_COOKIE.trim());
+		}
+	}
+
+	/**
+	 * 短い待機を入れて連続アクセスを緩和します。
+	 */
+	private void applyRequestDelay() {
+		int baseDelay = Configurations.REQUEST_DELAY_MILLIS;
+		if (baseDelay <= 0) {
+			return;
+		}
+		int jitter = ThreadLocalRandom.current().nextInt(0, 250);
+		try {
+			Thread.sleep(baseDelay + jitter);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
 	}
 
 	/**
@@ -383,7 +446,8 @@ public class Crawler {
 		Elements links = result.document
 				.select("a[href], link[href], script[src], img[src], source[src], video[src], audio[src]");
 		for (Element el : links) {
-			String url = el.hasAttr("href") ? el.attr("abs:href") : el.attr("abs:src");
+			boolean isHrefLink = el.hasAttr("href");
+			String url = isHrefLink ? el.attr("abs:href") : el.attr("abs:src");
 			targets.add(url);
 		}
 		for (String url : targets) {
@@ -394,7 +458,7 @@ public class Crawler {
 			if (!CrawlUtils.isHttp(candidate)) {
 				continue;
 			}
-			if (sameHostOnly && !CrawlUtils.sameHost(startUri, candidate)) {
+			if (sameHostOnly && !CrawlUtils.sameHost(startUri, candidate) && !isOffHostAsset(url)) {
 				continue;
 			}
 			if (visited.contains(candidate)) {
@@ -402,6 +466,30 @@ public class Crawler {
 			}
 			queue.add(new CrawlTask(candidate, nextDepth));
 		}
+	}
+
+	/**
+	 * 同一ホスト制限時でも許可する外部静的アセットかを判定します。
+	 */
+	private boolean isOffHostAsset(String url) {
+		if (url == null) {
+			return false;
+		}
+		String lower = url.toLowerCase(Locale.ENGLISH);
+		int q = lower.indexOf('?');
+		if (q >= 0) {
+			lower = lower.substring(0, q);
+		}
+		int hash = lower.indexOf('#');
+		if (hash >= 0) {
+			lower = lower.substring(0, hash);
+		}
+		return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+				|| lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".svg")
+				|| lower.endsWith(".css") || lower.endsWith(".js") || lower.endsWith(".ico")
+				|| lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mp3")
+				|| lower.endsWith(".woff") || lower.endsWith(".woff2") || lower.endsWith(".ttf")
+				|| lower.endsWith(".otf");
 	}
 
 	/**
