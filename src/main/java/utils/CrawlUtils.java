@@ -44,6 +44,12 @@ public class CrawlUtils {
 	/**
 	 * レスポンスがBASIC認証のチャレンジかどうかを判定します。
 	 *
+	 * @param wwwAuthenticateHeader WWW-Authenticateヘッダ値
+	 * @return BASIC認証チャレンジの場合はtrue
+	 */
+	/**
+	 * レスポンスがBASIC認証のチャレンジかどうかを判定します。
+	 *
 	 * @param response HTTPレスポンス
 	 * @return BASIC認証チャレンジの場合はtrue
 	 */
@@ -51,11 +57,14 @@ public class CrawlUtils {
 		if (response == null) {
 			return false;
 		}
-		String header = response.header("WWW-Authenticate");
-		if (header == null) {
+		return isBasicAuthChallenge(response.header("WWW-Authenticate"));
+	}
+
+	public static boolean isBasicAuthChallenge(String wwwAuthenticateHeader) {
+		if (wwwAuthenticateHeader == null) {
 			return false;
 		}
-		return Pattern.compile("(?i)\\bbasic\\b").matcher(header).find();
+		return Pattern.compile("(?i)\\bbasic\\b").matcher(wwwAuthenticateHeader).find();
 	}
 
 	/**
